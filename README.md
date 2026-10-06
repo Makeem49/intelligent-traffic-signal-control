@@ -774,9 +774,6 @@ python scripts/evaluate_scenarios.py
 
 ---
 
-## License
-
-Add the appropriate project licence here if applicable.
 
 ```
 ```
