@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<routes>
+
+    <vType
+        id="car"
+        accel="2.6"
+        decel="4.5"
+        sigma="0.5"
+        length="5"
+        minGap="2.5"
+        maxSpeed="13.89"/>
+
+    <route
+        id="r_ns"
+        edges="north_in south_out"/>
+
+    <route
+        id="r_sn"
+        edges="south_in north_out"/>
+
+    <route
+        id="r_ew"
+        edges="east_in west_out"/>
+
+    <route
+        id="r_we"
+        edges="west_in east_out"/>
+
+
+    <flow
+        id="north_flow"
+        type="car"
+        route="r_ns"
+        begin="0"
+        end="900"
+        vehsPerHour="600"
+        departLane="best"
+        departSpeed="max"/>
+
+    <flow
+        id="south_flow"
+        type="car"
+        route="r_sn"
+        begin="0"
+        end="900"
+        vehsPerHour="200"
+        departLane="best"
+        departSpeed="max"/>
+
+    <flow
+        id="east_flow"
+        type="car"
+        route="r_ew"
+        begin="0"
+        end="900"
+        vehsPerHour="500"
+        departLane="best"
+        departSpeed="max"/>
+
+    <flow
+        id="west_flow"
+        type="car"
+        route="r_we"
+        begin="0"
+        end="900"
+        vehsPerHour="100"
+        departLane="best"
+        departSpeed="max"/>
+
+</routes>

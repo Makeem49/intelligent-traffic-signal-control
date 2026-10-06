@@ -1,0 +1,1065 @@
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+# =============================================================
+# PROJECT PATH
+# =============================================================
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+
+# =============================================================
+# IMPORTS
+# =============================================================
+
+import random
+
+import numpy as np
+import torch
+import yaml
+
+from env.sumo_env import SumoTrafficEnv
+from models.lstm_predictor import TrafficLSTM
+from models.meta_sac import DiscreteSAC
+from controllers.controller_manager import ControllerManager
+
+
+# =============================================================
+# HISTORY
+# =============================================================
+
+def padded_history(
+    history,
+    H,
+    dim,
+):
+    """
+    Return the most recent H feature vectors.
+
+    If fewer than H vectors are available, pad from
+    the beginning using the first available vector.
+
+    If no history exists, return zeros.
+    """
+
+    arr = np.asarray(
+        history[-H:],
+        dtype=np.float32,
+    )
+
+    # ---------------------------------------------------------
+    # Pad history if necessary
+    # ---------------------------------------------------------
+
+    if len(arr) < H:
+
+        if len(arr) > 0:
+
+            arr = np.pad(
+                arr,
+                (
+                    (H - len(arr), 0),
+                    (0, 0),
+                ),
+                mode="edge",
+            )
+
+        else:
+
+            arr = np.zeros(
+                (H, dim),
+                dtype=np.float32,
+            )
+
+    return arr
+
+
+# =============================================================
+# BUILD META-SAC STATE
+# =============================================================
+
+def build_meta_state(
+    state,
+    history,
+    lstm,
+    H,
+    F,
+    dim,
+    x_mean,
+    x_std,
+    y_mean,
+    y_std,
+):
+    """
+    Construct the Meta-SAC state.
+
+    Current environment state:
+        14 features
+
+    LSTM prediction:
+        6 future steps × 12 traffic features
+        = 72 features
+
+    Meta-SAC state:
+        14 + 72 = 86 features
+
+    The LSTM input is normalized using the same
+    statistics used during LSTM training.
+
+    The LSTM output is then converted back to
+    the original traffic scale.
+    """
+
+    # ---------------------------------------------------------
+    # Get most recent H observations
+    # ---------------------------------------------------------
+
+    hist = padded_history(
+        history,
+        H,
+        dim,
+    )
+
+    # ---------------------------------------------------------
+    # Normalize LSTM input
+    # ---------------------------------------------------------
+
+    hist_normalized = (
+        hist - x_mean
+    ) / (
+        x_std + 1e-8
+    )
+
+    hist_normalized = hist_normalized.astype(
+        np.float32
+    )
+
+    # ---------------------------------------------------------
+    # LSTM prediction
+    # ---------------------------------------------------------
+
+    with torch.no_grad():
+
+        prediction_normalized = lstm(
+            torch.from_numpy(
+                hist_normalized[None]
+            )
+        ).numpy()[0]
+
+    # ---------------------------------------------------------
+    # Denormalize LSTM prediction
+    # ---------------------------------------------------------
+
+    prediction = (
+        prediction_normalized
+        * (y_std + 1e-8)
+        + y_mean
+    )
+
+    prediction = prediction.astype(
+        np.float32
+    )
+
+    # ---------------------------------------------------------
+    # Traffic quantities cannot be negative
+    # ---------------------------------------------------------
+
+    prediction = np.maximum(
+        prediction,
+        0.0,
+    )
+
+    # ---------------------------------------------------------
+    # Build 86-D Meta-SAC state
+    # ---------------------------------------------------------
+
+    meta_state = np.concatenate(
+        [
+            np.asarray(
+                state,
+                dtype=np.float32,
+            ),
+            prediction.reshape(-1),
+        ]
+    ).astype(
+        np.float32
+    )
+
+    # ---------------------------------------------------------
+    # Safety checks
+    # ---------------------------------------------------------
+
+    if meta_state.shape != (86,):
+
+        raise ValueError(
+            "Invalid Meta-SAC state shape: "
+            f"{meta_state.shape}. "
+            "Expected (86,)."
+        )
+
+    if not np.all(
+        np.isfinite(meta_state)
+    ):
+
+        raise ValueError(
+            "Meta-SAC state contains "
+            "NaN or Inf values."
+        )
+
+    return meta_state
+
+
+# =============================================================
+# MAIN
+# =============================================================
+
+def main():
+
+    # =========================================================
+    # LOAD CONFIG
+    # =========================================================
+
+    config_path = (
+        PROJECT_ROOT
+        / "configs"
+        / "config.yaml"
+    )
+
+    with open(
+        config_path,
+        "r",
+    ) as f:
+
+        cfg = yaml.safe_load(f)
+
+    # =========================================================
+    # RANDOM SEED
+    # =========================================================
+
+    seed = int(
+        cfg.get(
+            "seed",
+            42,
+        )
+    )
+
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+    # =========================================================
+    # DIMENSIONS
+    # =========================================================
+
+    H = int(
+        cfg["features"]["history_length"]
+    )
+
+    F = int(
+        cfg["features"]["forecast_horizon"]
+    )
+
+    dim = int(
+        cfg["features"]["input_size"]
+    )
+
+    output_size = int(
+        cfg["features"]["output_size"]
+    )
+
+    # ---------------------------------------------------------
+    # Validate expected dimensions
+    # ---------------------------------------------------------
+
+    if dim != 14:
+
+        raise ValueError(
+            f"Expected environment input dimension 14, "
+            f"but config specifies {dim}."
+        )
+
+    if output_size != 12:
+
+        raise ValueError(
+            f"Expected LSTM output size 12, "
+            f"but config specifies {output_size}."
+        )
+
+    if H != 12:
+
+        raise ValueError(
+            f"Expected history length 12, "
+            f"but config specifies {H}."
+        )
+
+    if F != 6:
+
+        raise ValueError(
+            f"Expected forecast horizon 6, "
+            f"but config specifies {F}."
+        )
+
+    # ---------------------------------------------------------
+    # Meta-SAC dimension
+    # ---------------------------------------------------------
+
+    meta_state_dim = (
+        dim
+        + output_size * F
+    )
+
+    print()
+    print("=" * 70)
+    print("HATCS META-SAC TRAINING")
+    print("=" * 70)
+
+    print(
+        f"Environment state dimension : {dim}"
+    )
+
+    print(
+        f"LSTM forecast dimension     : "
+        f"{output_size * F}"
+    )
+
+    print(
+        f"Meta-SAC state dimension    : "
+        f"{meta_state_dim}"
+    )
+
+    print(
+        f"LSTM history length         : {H}"
+    )
+
+    print(
+        f"LSTM forecast horizon       : {F}"
+    )
+
+    print("=" * 70)
+    print()
+
+    # =========================================================
+    # LOAD LSTM
+    # =========================================================
+
+    print("Loading LSTM...")
+
+    lstm = TrafficLSTM(
+        input_size=dim,
+        output_size=output_size,
+        hidden_size=int(
+            cfg["lstm"]["hidden_size"]
+        ),
+        num_layers=int(
+            cfg["lstm"]["num_layers"]
+        ),
+        horizon=F,
+        dropout=float(
+            cfg["lstm"]["dropout"]
+        ),
+    )
+
+    lstm_checkpoint = (
+        PROJECT_ROOT
+        / "checkpoints"
+        / "traffic_lstm.pt"
+    )
+
+    # ---------------------------------------------------------
+    # Check checkpoint exists
+    # ---------------------------------------------------------
+
+    if not lstm_checkpoint.exists():
+
+        raise FileNotFoundError(
+            "LSTM checkpoint not found:\n"
+            f"{lstm_checkpoint}"
+        )
+
+    # ---------------------------------------------------------
+    # Load complete checkpoint
+    # ---------------------------------------------------------
+
+    checkpoint = torch.load(
+        lstm_checkpoint,
+        map_location="cpu",
+        weights_only=False,
+    )
+
+    # ---------------------------------------------------------
+    # Validate checkpoint
+    # ---------------------------------------------------------
+
+    required_keys = [
+        "model_state_dict",
+        "input_size",
+        "output_size",
+        "history",
+        "horizon",
+        "x_mean",
+        "x_std",
+        "y_mean",
+        "y_std",
+    ]
+
+    missing_keys = [
+        key
+        for key in required_keys
+        if key not in checkpoint
+    ]
+
+    if missing_keys:
+
+        raise KeyError(
+            "LSTM checkpoint is missing required "
+            f"fields: {missing_keys}"
+        )
+
+    # ---------------------------------------------------------
+    # Validate checkpoint architecture
+    # ---------------------------------------------------------
+
+    checkpoint_input_size = int(
+        checkpoint["input_size"]
+    )
+
+    checkpoint_output_size = int(
+        checkpoint["output_size"]
+    )
+
+    checkpoint_history = int(
+        checkpoint["history"]
+    )
+
+    checkpoint_horizon = int(
+        checkpoint["horizon"]
+    )
+
+    if checkpoint_input_size != dim:
+
+        raise ValueError(
+            "LSTM checkpoint input size does not "
+            "match configuration.\n"
+            f"Checkpoint: {checkpoint_input_size}\n"
+            f"Config:      {dim}"
+        )
+
+    if checkpoint_output_size != output_size:
+
+        raise ValueError(
+            "LSTM checkpoint output size does not "
+            "match configuration.\n"
+            f"Checkpoint: {checkpoint_output_size}\n"
+            f"Config:      {output_size}"
+        )
+
+    if checkpoint_history != H:
+
+        raise ValueError(
+            "LSTM checkpoint history length does not "
+            "match configuration.\n"
+            f"Checkpoint: {checkpoint_history}\n"
+            f"Config:      {H}"
+        )
+
+    if checkpoint_horizon != F:
+
+        raise ValueError(
+            "LSTM checkpoint forecast horizon does not "
+            "match configuration.\n"
+            f"Checkpoint: {checkpoint_horizon}\n"
+            f"Config:      {F}"
+        )
+
+    # ---------------------------------------------------------
+    # Load neural-network weights
+    # ---------------------------------------------------------
+
+    lstm.load_state_dict(
+        checkpoint["model_state_dict"]
+    )
+
+    # ---------------------------------------------------------
+    # Load normalization statistics
+    # ---------------------------------------------------------
+
+    x_mean = np.asarray(
+        checkpoint["x_mean"],
+        dtype=np.float32,
+    )
+
+    x_std = np.asarray(
+        checkpoint["x_std"],
+        dtype=np.float32,
+    )
+
+    y_mean = np.asarray(
+        checkpoint["y_mean"],
+        dtype=np.float32,
+    )
+
+    y_std = np.asarray(
+        checkpoint["y_std"],
+        dtype=np.float32,
+    )
+
+    # ---------------------------------------------------------
+    # Validate normalization shapes
+    # ---------------------------------------------------------
+
+    if x_mean.shape != (dim,):
+
+        raise ValueError(
+            f"x_mean has shape {x_mean.shape}; "
+            f"expected ({dim},)."
+        )
+
+    if x_std.shape != (dim,):
+
+        raise ValueError(
+            f"x_std has shape {x_std.shape}; "
+            f"expected ({dim},)."
+        )
+
+    if y_mean.shape != (output_size,):
+
+        raise ValueError(
+            f"y_mean has shape {y_mean.shape}; "
+            f"expected ({output_size},)."
+        )
+
+    if y_std.shape != (output_size,):
+
+        raise ValueError(
+            f"y_std has shape {y_std.shape}; "
+            f"expected ({output_size},)."
+        )
+
+    # ---------------------------------------------------------
+    # Prevent division by zero
+    # ---------------------------------------------------------
+
+    x_std = np.maximum(
+        x_std,
+        1e-8,
+    )
+
+    y_std = np.maximum(
+        y_std,
+        1e-8,
+    )
+
+    lstm.eval()
+
+    print(
+        f"LSTM loaded -> {lstm_checkpoint}"
+    )
+
+    print(
+        "LSTM normalization statistics loaded"
+    )
+
+    print(
+        f"  x_mean shape: {x_mean.shape}"
+    )
+
+    print(
+        f"  x_std shape : {x_std.shape}"
+    )
+
+    print(
+        f"  y_mean shape: {y_mean.shape}"
+    )
+
+    print(
+        f"  y_std shape : {y_std.shape}"
+    )
+
+    # =========================================================
+    # CREATE META-SAC
+    # =========================================================
+
+    print()
+    print("Creating Meta-SAC...")
+
+    meta_cfg = cfg["meta"]
+
+    meta = DiscreteSAC(
+        meta_state_dim,
+        4,
+        lr=float(
+            meta_cfg["actor_lr"]
+        ),
+        gamma=float(
+            meta_cfg["gamma"]
+        ),
+        tau=float(
+            meta_cfg["tau"]
+        ),
+        alpha=float(
+            meta_cfg["alpha"]
+        ),
+        capacity=int(
+            meta_cfg["replay_size"]
+        ),
+    )
+
+    print(
+        "Meta-SAC created"
+    )
+
+    # =========================================================
+    # CONTROLLER MANAGER
+    # =========================================================
+
+    print()
+    print("Creating Controller Manager...")
+
+    manager = ControllerManager(
+        cfg,
+        sac_state_dim=dim,
+    )
+
+    print(
+        "Controller Manager created"
+    )
+
+    # =========================================================
+    # LOAD TRAINED SAC EXPERT
+    # =========================================================
+
+    sac_checkpoint = (
+        PROJECT_ROOT
+        / "checkpoints"
+        / "sac_expert.pt"
+    )
+
+    if not sac_checkpoint.exists():
+
+        raise FileNotFoundError(
+            "SAC Expert checkpoint not found:\n"
+            f"{sac_checkpoint}"
+        )
+
+    print()
+    print("Loading SAC Expert...")
+
+    manager.load_sac_expert(
+        sac_checkpoint
+    )
+
+    print(
+        "SAC Expert loaded successfully"
+    )
+
+    # =========================================================
+    # SUMO ENVIRONMENT
+    # =========================================================
+
+    print()
+    print("Creating SUMO environment...")
+
+    env = SumoTrafficEnv(
+        cfg
+    )
+
+    print(
+        "SUMO environment created"
+    )
+
+    # =========================================================
+    # TRAINING PARAMETERS
+    # =========================================================
+
+    episodes = int(
+        meta_cfg["episodes"]
+    )
+
+    decision_interval = int(
+        meta_cfg["decision_interval"]
+    )
+
+    batch_size = int(
+        meta_cfg["batch_size"]
+    )
+
+    print()
+    print("=" * 70)
+    print("TRAINING CONFIGURATION")
+    print("=" * 70)
+
+    print(
+        f"Episodes                  : {episodes}"
+    )
+
+    print(
+        f"Meta decision interval    : "
+        f"{decision_interval} seconds"
+    )
+
+    print(
+        f"Meta batch size           : {batch_size}"
+    )
+
+    print(
+        f"Meta actions              : 4"
+    )
+
+    print(
+        "  0 = Fixed-Time"
+    )
+
+    print(
+        "  1 = Webster"
+    )
+
+    print(
+        "  2 = SOTL"
+    )
+
+    print(
+        "  3 = SAC Expert"
+    )
+
+    print("=" * 70)
+    print()
+
+    # =========================================================
+    # TRAINING
+    # =========================================================
+
+    try:
+
+        for ep in range(
+            1,
+            episodes + 1,
+        ):
+
+            # -------------------------------------------------
+            # Reset environment
+            # -------------------------------------------------
+
+            state, _ = env.reset(
+                seed=seed + ep
+            )
+
+            # -------------------------------------------------
+            # Validate initial state
+            # -------------------------------------------------
+
+            state = np.asarray(
+                state,
+                dtype=np.float32,
+            )
+
+            if state.shape != (dim,):
+
+                raise ValueError(
+                    "Environment returned invalid "
+                    f"state shape: {state.shape}"
+                )
+
+            # -------------------------------------------------
+            # History starts with current state
+            # -------------------------------------------------
+
+            history = [
+                state.copy()
+            ]
+
+            done = False
+
+            ep_return = 0.0
+
+            decision_count = 0
+
+            controller_counts = {
+                0: 0,
+                1: 0,
+                2: 0,
+                3: 0,
+            }
+
+            # =================================================
+            # EPISODE LOOP
+            # =================================================
+
+            while not done:
+
+                # =============================================
+                # BUILD CURRENT META STATE
+                # =============================================
+
+                meta_state = build_meta_state(
+                    state=state,
+                    history=history,
+                    lstm=lstm,
+                    H=H,
+                    F=F,
+                    dim=dim,
+                    x_mean=x_mean,
+                    x_std=x_std,
+                    y_mean=y_mean,
+                    y_std=y_std,
+                )
+
+                # =============================================
+                # META-SAC SELECTS CONTROLLER
+                # =============================================
+
+                controller_id = meta.act(
+                    meta_state,
+                    deterministic=False,
+                )
+
+                controller_id = int(
+                    controller_id
+                )
+
+                if controller_id not in (
+                    0,
+                    1,
+                    2,
+                    3,
+                ):
+
+                    raise ValueError(
+                        "Meta-SAC returned invalid "
+                        f"controller ID: {controller_id}"
+                    )
+
+                controller_counts[
+                    controller_id
+                ] += 1
+
+                decision_count += 1
+
+                controller_name = (
+                    manager.name(
+                        controller_id
+                    )
+                )
+
+                # =============================================
+                # EXECUTE SELECTED CONTROLLER
+                # =============================================
+
+                interval_reward = 0.0
+
+                interval_steps = 0
+
+                while (
+                    interval_steps
+                    < decision_interval
+                    and not done
+                ):
+
+                    # -----------------------------------------
+                    # Rule-controller observation
+                    # -----------------------------------------
+
+                    rule_obs = (
+                        env.rule_view()
+                    )
+
+                    # -----------------------------------------
+                    # Controller produces target stage
+                    #
+                    # SAC Expert receives the 14-D state.
+                    # Classical controllers receive rule_obs.
+                    # -----------------------------------------
+
+                    target_stage = manager.act(
+                        controller_id=controller_id,
+                        rule_obs=rule_obs,
+                        sac_state=state,
+                    )
+
+                    # -----------------------------------------
+                    # Execute one SUMO step
+                    # -----------------------------------------
+
+                    (
+                        next_state,
+                        reward,
+                        term,
+                        trunc,
+                        info,
+                    ) = env.step(
+                        target_stage
+                    )
+
+                    done = (
+                        bool(term)
+                        or bool(trunc)
+                    )
+
+                    reward = float(
+                        reward
+                    )
+
+                    # -----------------------------------------
+                    # Accumulate reward
+                    # -----------------------------------------
+
+                    interval_reward += reward
+
+                    ep_return += reward
+
+                    interval_steps += 1
+
+                    # -----------------------------------------
+                    # Update current state
+                    # -----------------------------------------
+
+                    state = np.asarray(
+                        next_state,
+                        dtype=np.float32,
+                    )
+
+                    # -----------------------------------------
+                    # Update LSTM history
+                    # -----------------------------------------
+
+                    history.append(
+                        state.copy()
+                    )
+
+                # =============================================
+                # BUILD NEXT META STATE
+                # =============================================
+
+                next_meta_state = (
+                    build_meta_state(
+                        state=state,
+                        history=history,
+                        lstm=lstm,
+                        H=H,
+                        F=F,
+                        dim=dim,
+                        x_mean=x_mean,
+                        x_std=x_std,
+                        y_mean=y_mean,
+                        y_std=y_std,
+                    )
+                )
+
+                # =============================================
+                # STORE META TRANSITION
+                # =============================================
+
+                meta.rb.add(
+                    meta_state,
+                    controller_id,
+                    interval_reward,
+                    next_meta_state,
+                    done,
+                )
+
+                # =============================================
+                # UPDATE META-SAC
+                # =============================================
+
+                loss = meta.update(
+                    batch_size
+                )
+
+                # =============================================
+                # LOG DECISION
+                # =============================================
+
+                print(
+                    f"  decision="
+                    f"{decision_count:03d} "
+                    f"controller="
+                    f"{controller_name:<11} "
+                    f"steps="
+                    f"{interval_steps:02d} "
+                    f"reward="
+                    f"{interval_reward:8.3f}"
+                )
+
+            # =================================================
+            # EPISODE SUMMARY
+            # =================================================
+
+            print()
+
+            print(
+                f"meta episode="
+                f"{ep:03d} "
+                f"return="
+                f"{ep_return:10.3f} "
+                f"decisions="
+                f"{decision_count:03d}"
+            )
+
+            print(
+                "controller usage: "
+                f"Fixed={controller_counts[0]} "
+                f"Webster={controller_counts[1]} "
+                f"SOTL={controller_counts[2]} "
+                f"SAC={controller_counts[3]}"
+            )
+
+            print(
+                f"replay size="
+                f"{len(meta.rb)}"
+            )
+
+            print(
+                "-" * 70
+            )
+
+    finally:
+
+        # =====================================================
+        # CLOSE SUMO
+        # =====================================================
+
+        env.close()
+
+    # =========================================================
+    # SAVE META-SAC
+    # =========================================================
+
+    output = (
+        PROJECT_ROOT
+        / "checkpoints"
+        / "meta_sac.pt"
+    )
+
+    output.parent.mkdir(
+        exist_ok=True
+    )
+
+    meta.save(
+        output
+    )
+
+    print()
+    print("=" * 70)
+    print("TRAINING COMPLETE")
+    print("=" * 70)
+
+    print(
+        f"Meta-SAC saved -> {output}"
+    )
+
+    print("=" * 70)
+
+
+# =============================================================
+# ENTRY POINT
+# =============================================================
+
+if __name__ == "__main__":
+
+    main()
+
