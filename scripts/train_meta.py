@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+import subprocess
 
 # =============================================================
 # PROJECT PATH
@@ -28,6 +29,60 @@ from env.sumo_env import SumoTrafficEnv
 from models.lstm_predictor import TrafficLSTM
 from models.meta_sac import DiscreteSAC
 from controllers.controller_manager import ControllerManager
+
+
+# =============================================================
+# TRAINING SCENARIOS
+# =============================================================
+
+TRAINING_SCENARIOS = (
+    "balanced",
+    "ns_heavy",
+    "ew_heavy",
+    "asymmetric",
+)
+
+
+def generate_scenario(scenario_name):
+    """Regenerate the SUMO route file for one training scenario."""
+
+    generator = (
+        PROJECT_ROOT
+        / "scripts"
+        / "generate_sumo_network.py"
+    )
+
+    subprocess.run(
+        [
+            sys.executable,
+            str(generator),
+            "--scenario",
+            scenario_name,
+        ],
+        check=True,
+    )
+
+
+def build_scenario_schedule(episodes, seed):
+    """Create a reproducible, balanced schedule of training scenarios."""
+
+    rng = random.Random(seed)
+    schedule = []
+
+    full_blocks = episodes // len(TRAINING_SCENARIOS)
+    remainder = episodes % len(TRAINING_SCENARIOS)
+
+    for _ in range(full_blocks):
+        block = list(TRAINING_SCENARIOS)
+        rng.shuffle(block)
+        schedule.extend(block)
+
+    if remainder:
+        block = list(TRAINING_SCENARIOS)
+        rng.shuffle(block)
+        schedule.extend(block[:remainder])
+
+    return schedule
 
 
 # =============================================================
@@ -112,8 +167,8 @@ def build_meta_state(
     The LSTM input is normalized using the same
     statistics used during LSTM training.
 
-    The LSTM output is then converted back to
-    the original traffic scale.
+    The LSTM output is then converted back
+    to the original traffic scale.
     """
 
     # ---------------------------------------------------------
@@ -659,34 +714,26 @@ def main():
     )
 
     # =========================================================
-    # SUMO ENVIRONMENT
-    # =========================================================
-
-    print()
-    print("Creating SUMO environment...")
-
-    env = SumoTrafficEnv(
-        cfg
-    )
-
-    print(
-        "SUMO environment created"
-    )
-
     # =========================================================
     # TRAINING PARAMETERS
     # =========================================================
 
-    episodes = int(
-        meta_cfg["episodes"]
+    episodes = int(meta_cfg["episodes"])
+    decision_interval = int(meta_cfg["decision_interval"])
+    batch_size = int(meta_cfg["batch_size"])
+
+    # Meta-SAC warm-up.  The configuration can explicitly provide
+    # warmup_steps; 600 is used as a safe default for this experiment.
+    warmup_steps = int(
+        meta_cfg.get("warmup_steps", 600)
     )
 
-    decision_interval = int(
-        meta_cfg["decision_interval"]
-    )
+    # Counts Meta-SAC controller-selection decisions across episodes.
+    global_meta_steps = 0
 
-    batch_size = int(
-        meta_cfg["batch_size"]
+    scenario_schedule = build_scenario_schedule(
+        episodes,
+        seed,
     )
 
     print()
@@ -705,6 +752,19 @@ def main():
 
     print(
         f"Meta batch size           : {batch_size}"
+    )
+
+    print(
+        f"Meta warm-up steps        : {warmup_steps}"
+    )
+
+    print(
+        f"Training scenarios        : "
+        f"{len(TRAINING_SCENARIOS)}"
+    )
+
+    print(
+        "  " + ", ".join(TRAINING_SCENARIOS)
     )
 
     print(
@@ -734,12 +794,35 @@ def main():
     # TRAINING
     # =========================================================
 
-    try:
+    for ep in range(
+        1,
+        episodes + 1,
+    ):
 
-        for ep in range(
-            1,
-            episodes + 1,
-        ):
+        # -----------------------------------------------------
+        # Select and generate this episode's traffic scenario
+        # -----------------------------------------------------
+
+        scenario_name = scenario_schedule[ep - 1]
+
+        print()
+        print(
+            f"SCENARIO: {scenario_name}"
+        )
+
+        generate_scenario(
+            scenario_name
+        )
+
+        # -----------------------------------------------------
+        # Create a fresh SUMO environment for this scenario
+        # -----------------------------------------------------
+
+        env = SumoTrafficEnv(
+            cfg
+        )
+
+        try:
 
             # -------------------------------------------------
             # Reset environment
@@ -813,10 +896,32 @@ def main():
                 # META-SAC SELECTS CONTROLLER
                 # =============================================
 
-                controller_id = meta.act(
-                    meta_state,
-                    deterministic=False,
-                )
+                # -------------------------------------------------
+                # -------------------------------------------------
+                # Warm-up:
+                #
+                # During the first warmup_steps meta decisions,
+                # sample all four controllers uniformly at random.
+                #
+                # After warm-up, Meta-SAC controls the selection.
+                # -------------------------------------------------
+
+                if global_meta_steps < warmup_steps:
+
+                    controller_id = random.randrange(4)
+
+                    selection_mode = "warmup"
+
+                else:
+
+                    controller_id = meta.act(
+                        meta_state,
+                        deterministic=False,
+                    )
+
+                    selection_mode = "policy"
+
+                global_meta_steps += 1
 
                 controller_id = int(
                     controller_id
@@ -979,6 +1084,8 @@ def main():
                     f"{decision_count:03d} "
                     f"controller="
                     f"{controller_name:<11} "
+                    f"mode="
+                    f"{selection_mode:<7} "
                     f"steps="
                     f"{interval_steps:02d} "
                     f"reward="
@@ -994,6 +1101,8 @@ def main():
             print(
                 f"meta episode="
                 f"{ep:03d} "
+                f"scenario="
+                f"{scenario_name:<10} "
                 f"return="
                 f"{ep_return:10.3f} "
                 f"decisions="
@@ -1014,16 +1123,22 @@ def main():
             )
 
             print(
+                f"global meta steps="
+                f"{global_meta_steps}"
+            )
+
+            print(
                 "-" * 70
             )
 
-    finally:
+        finally:
 
-        # =====================================================
-        # CLOSE SUMO
-        # =====================================================
+            # -----------------------------------------------
+            # Close this episode's SUMO instance before the
+            # next scenario route file is generated.
+            # -----------------------------------------------
 
-        env.close()
+            env.close()
 
     # =========================================================
     # SAVE META-SAC
@@ -1062,4 +1177,3 @@ def main():
 if __name__ == "__main__":
 
     main()
-

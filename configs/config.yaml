@@ -58,6 +58,7 @@ meta:
   episodes: 100
 
   decision_interval: 15
+  warmup_steps: 600
 
 controllers:
   fixed:
