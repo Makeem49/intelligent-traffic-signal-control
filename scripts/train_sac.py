@@ -11,12 +11,17 @@ import yaml
 from env.sumo_env import SumoTrafficEnv
 from controllers.sac_expert import SACExpert
 from utils.replay import ReplayBuffer
+from scripts.train_meta import build_scenario_schedule, generate_scenario
 
 
 def main():
     with open(PROJECT_ROOT / "configs/config.yaml") as f:
         cfg = yaml.safe_load(f)
-    seed = int(cfg.get("seed", 42)); random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
+    seed = int(cfg.get("seed", 42))
+    # Train across all four scenarios (same balanced schedule as Meta-SAC),
+    # not just whichever route file is present.
+    schedule = build_scenario_schedule(int(cfg["sac"]["episodes"]), seed)
+    random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
     env = SumoTrafficEnv(cfg)
     sc = cfg["sac"]
     agent = SACExpert(14, lr=sc["actor_lr"], gamma=sc["gamma"], tau=sc["tau"], alpha=sc["alpha"])
@@ -24,6 +29,9 @@ def main():
     steps = 0
     try:
         for ep in range(1, sc["episodes"] + 1):
+            # SUMO is closed at the end of each episode, so the route file
+            # can be regenerated before the next reset.
+            generate_scenario(schedule[ep - 1])
             state, _ = env.reset(seed=seed + ep)
             done = False; ep_return = 0.0
             while not done:
@@ -36,7 +44,7 @@ def main():
                 if steps >= sc["update_after"]:
                     for _ in range(sc["updates_per_step"]):
                         agent.update(rb, sc["batch_size"])
-            print(f"episode={ep:03d} return={ep_return:.2f} steps={steps}")
+            print(f"episode={ep:03d} scenario={schedule[ep - 1]} return={ep_return:.2f} steps={steps}")
     finally:
         env.close()
     out = PROJECT_ROOT / "checkpoints/sac_expert.pt"; out.parent.mkdir(exist_ok=True); agent.save(out)

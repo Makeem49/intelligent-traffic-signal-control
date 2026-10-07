@@ -777,3 +777,51 @@ python scripts/evaluate_scenarios.py
 
 ```
 ```
+
+## Reproducible final run
+
+Set SUMO first:
+
+```bash
+export SUMO_HOME=/Library/Frameworks/EclipseSUMO.framework/Versions/1.27.1/EclipseSUMO
+export PATH="$SUMO_HOME/bin:$PATH"
+```
+
+Validate the installation:
+
+```bash
+python scripts/validate_project.py
+```
+
+Run the complete experiment:
+
+```bash
+python scripts/run_pipeline.py
+```
+
+To retain the existing LSTM data and only retrain/evaluate:
+
+```bash
+python scripts/run_pipeline.py --skip-data
+```
+
+To evaluate existing checkpoints without retraining:
+
+```bash
+python scripts/run_pipeline.py --skip-training
+```
+
+The principal multi-scenario result is written to:
+
+```text
+results/multi_scenario/multi_scenario_results.csv
+```
+
+Baseline-only results are written to:
+
+```text
+results/multi_scenario/baseline_results.csv
+```
+
+The evaluation uses the final cumulative SUMO throughput value for each episode rather than summing the cumulative value at every simulation step.
+

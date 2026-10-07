@@ -393,7 +393,7 @@ def main():
 
                 total_wait = 0.0
                 total_queue = 0.0
-                total_throughput = 0.0
+                final_throughput = 0.0
                 total_reward = 0.0
 
                 while not done:
@@ -454,14 +454,24 @@ def main():
                         # -------------------------------------------------
                         # 5. Build Meta-SAC state
                         # -------------------------------------------------
+                        traffic_scale = np.asarray(
+                            [5.0] * 4 + [10.0] * 4 + [1.0] * 4,
+                            dtype=np.float32,
+                        )
+                        current_scaled = state.copy()
+                        current_scaled[:12] = (
+                            current_scaled[:12] / traffic_scale
+                        )
+                        prediction_scaled = (
+                            pred.reshape(F, 12) / traffic_scale
+                        ).reshape(-1)
+
                         meta_state = np.concatenate(
                             [
-                                state,
-                                pred.reshape(-1),
+                                current_scaled,
+                                prediction_scaled,
                             ]
-                        ).astype(
-                            np.float32
-                        )
+                        ).astype(np.float32)
 
                         if meta_state.shape != (
                             meta_state_dim,
@@ -564,7 +574,7 @@ def main():
                         info["queue"]
                     )
 
-                    total_throughput += float(
+                    final_throughput = float(
                         info["throughput"]
                     )
 
@@ -579,7 +589,7 @@ def main():
                     (
                         total_wait,
                         total_queue,
-                        total_throughput,
+                        final_throughput,
                         total_reward,
                     )
                 )
@@ -588,7 +598,7 @@ def main():
                     f"episode={ep + 1:02d}/{evaluation_episodes} "
                     f"waiting={total_wait:10.3f} "
                     f"queue={total_queue:10.3f} "
-                    f"throughput={total_throughput:10.3f} "
+                    f"throughput={final_throughput:10.3f} "
                     f"reward={total_reward:10.3f}"
                 )
 

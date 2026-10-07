@@ -267,6 +267,16 @@ class SumoTrafficEnv(gym.Env):
             phase,
         )
 
+        # The network's static program ends each green after 30 s and
+        # would advance to yellow/the other green on its own, leaving
+        # self.stage out of sync with the real signal. Hold the green
+        # until this environment requests a change (max-green is
+        # enforced in step()).
+        self.traci.trafficlight.setPhaseDuration(
+            self.tls,
+            self.episode_seconds,
+        )
+
     def _set_yellow(self) -> None:
         """Set the yellow phase for the current green stage."""
 
@@ -552,6 +562,7 @@ class SumoTrafficEnv(gym.Env):
         # Reset environment state.
         self.step_count = 0
         self.sim_time = 0.0
+        self.total_arrived = 0
 
         self.stage = 0
         self.stage_elapsed = 0.0

@@ -8,6 +8,10 @@ import numpy as np
 import yaml
 
 from env.sumo_env import SumoTrafficEnv
+from scripts.train_meta import (
+    build_scenario_schedule,
+    generate_scenario,
+)
 
 
 def main():
@@ -17,10 +21,20 @@ def main():
     rng = np.random.default_rng(cfg.get("seed", 42))
     env = SumoTrafficEnv(cfg)
 
+    episodes = int(cfg["data"]["lstm_collection_episodes"])
+
+    # Collect from all four traffic scenarios (same balanced schedule
+    # as Meta-SAC training), not just whichever route file is present.
+    schedule = build_scenario_schedule(episodes, int(cfg.get("seed", 42)))
+
     rows = []
 
     try:
-        for ep in range(cfg["data"]["lstm_collection_episodes"]):
+        for ep in range(episodes):
+
+            # SUMO is closed at the end of each episode, so the route
+            # file can be regenerated before the next reset.
+            generate_scenario(schedule[ep])
 
             state, _ = env.reset(
                 seed=int(rng.integers(0, 2**31 - 1))
@@ -43,6 +57,7 @@ def main():
 
             print(
                 f"episode={ep + 1} "
+                f"scenario={schedule[ep]} "
                 f"episode_states={episode_states} "
                 f"total_states={len(rows)}"
             )

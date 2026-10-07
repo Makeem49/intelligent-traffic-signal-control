@@ -231,20 +231,34 @@ def build_meta_state(
     )
 
     # ---------------------------------------------------------
-    # Build 86-D Meta-SAC state
+    # Build 86-D Meta-SAC state.
+    #
+    # The environment state uses three different numeric ranges:
+    # queue_norm <= 5, waiting_norm <= 10, occupancy_norm <= 1.
+    # The forecast contains the same twelve traffic quantities.
+    # Scale the traffic features to approximately [0, 1] before
+    # presenting them to Meta-SAC. Stage and elapsed are already
+    # bounded in [0, 1].
     # ---------------------------------------------------------
+    current_state = np.asarray(state, dtype=np.float32)
+    traffic_scale = np.asarray(
+        [5.0] * 4 + [10.0] * 4 + [1.0] * 4,
+        dtype=np.float32,
+    )
+
+    current_scaled = current_state.copy()
+    current_scaled[:12] = current_scaled[:12] / traffic_scale
+
+    prediction_scaled = (
+        prediction.reshape(F, 12) / traffic_scale
+    ).reshape(-1)
 
     meta_state = np.concatenate(
         [
-            np.asarray(
-                state,
-                dtype=np.float32,
-            ),
-            prediction.reshape(-1),
+            current_scaled,
+            prediction_scaled,
         ]
-    ).astype(
-        np.float32
-    )
+    ).astype(np.float32)
 
     # ---------------------------------------------------------
     # Safety checks
@@ -268,6 +282,45 @@ def build_meta_state(
         )
 
     return meta_state
+
+
+# =============================================================
+# INSPECT META-SAC (diagnostics only)
+# =============================================================
+
+def inspect_policy(
+    meta,
+    meta_state,
+):
+    """
+    Return the actor's controller probabilities and the
+    critic's Q-values (minimum of the twin critics) for one
+    Meta-SAC state.
+
+    Read-only: no sampling and no gradients, so calling it
+    does not consume the torch RNG or change training.
+    """
+
+    state_tensor = torch.as_tensor(
+        meta_state,
+        dtype=torch.float32,
+    ).unsqueeze(0)
+
+    with torch.no_grad():
+
+        probabilities = meta.actor(
+            state_tensor
+        )[0]
+
+        q_values = torch.minimum(
+            meta.q1(state_tensor)[0],
+            meta.q2(state_tensor)[0],
+        )
+
+    return (
+        probabilities.cpu().numpy(),
+        q_values.cpu().numpy(),
+    )
 
 
 # =============================================================
@@ -648,8 +701,11 @@ def main():
     meta = DiscreteSAC(
         meta_state_dim,
         4,
-        lr=float(
+        actor_lr=float(
             meta_cfg["actor_lr"]
+        ),
+        critic_lr=float(
+            meta_cfg["critic_lr"]
         ),
         gamma=float(
             meta_cfg["gamma"]
@@ -663,10 +719,27 @@ def main():
         capacity=int(
             meta_cfg["replay_size"]
         ),
+        auto_alpha=bool(
+            meta_cfg.get("auto_alpha", False)
+        ),
+        target_entropy_ratio=float(
+            meta_cfg.get("target_entropy_ratio", 0.5)
+        ),
+        alpha_lr=(
+            float(meta_cfg["alpha_lr"])
+            if "alpha_lr" in meta_cfg
+            else None
+        ),
     )
 
     print(
         "Meta-SAC created"
+    )
+
+    print(
+        f"  automatic alpha : {meta.auto_alpha} "
+        f"(initial alpha={meta.alpha}, "
+        f"target entropy={meta.target_entropy:.3f})"
     )
 
     # =========================================================
@@ -722,6 +795,13 @@ def main():
     decision_interval = int(meta_cfg["decision_interval"])
     batch_size = int(meta_cfg["batch_size"])
 
+    # Gradient updates per Meta-SAC decision. Each decision costs 15
+    # SUMO seconds but only one transition, so a single update per
+    # decision leaves the critic badly under-trained.
+    updates_per_decision = int(
+        meta_cfg.get("updates_per_decision", 1)
+    )
+
     # Meta-SAC warm-up.  The configuration can explicitly provide
     # warmup_steps; 600 is used as a safe default for this experiment.
     warmup_steps = int(
@@ -730,6 +810,40 @@ def main():
 
     # Counts Meta-SAC controller-selection decisions across episodes.
     global_meta_steps = 0
+
+    # Counts gradient updates actually applied to Meta-SAC.
+    meta_updates = 0
+
+    # ---------------------------------------------------------
+    # Warm-up reward diagnostics.
+    #
+    # These are collected across the entire warm-up period,
+    # not reset at the start of each episode.
+    #
+    # Controller IDs:
+    #   0 = Fixed-Time
+    #   1 = Webster
+    #   2 = SOTL
+    #   3 = SAC Expert
+    # ---------------------------------------------------------
+    warmup_rewards = {
+        0: [],
+        1: [],
+        2: [],
+        3: [],
+    }
+
+    warmup_scenario_rewards = {
+        scenario: {
+            0: [],
+            1: [],
+            2: [],
+            3: [],
+        }
+        for scenario in TRAINING_SCENARIOS
+    }
+
+    warmup_diagnostic_printed = False
 
     scenario_schedule = build_scenario_schedule(
         episodes,
@@ -756,6 +870,10 @@ def main():
 
     print(
         f"Meta warm-up steps        : {warmup_steps}"
+    )
+
+    print(
+        f"Updates per decision      : {updates_per_decision}"
     )
 
     print(
@@ -868,6 +986,10 @@ def main():
                 2: 0,
                 3: 0,
             }
+            # Policy probabilities and Q-values seen at each
+            # policy-selected decision (diagnostics only).
+            episode_probs = []
+            episode_q = []
 
             # =================================================
             # EPISODE LOOP
@@ -897,22 +1019,45 @@ def main():
                 # =============================================
 
                 # -------------------------------------------------
-                # -------------------------------------------------
                 # Warm-up:
                 #
                 # During the first warmup_steps meta decisions,
-                # sample all four controllers uniformly at random.
+                # sample all four controllers uniformly at random
+                # and only collect experience (no learning).
                 #
-                # After warm-up, Meta-SAC controls the selection.
+                # After warm-up, Meta-SAC controls the selection
+                # and is updated after every decision.
+                #
+                # in_warmup is decided once, before the counter is
+                # incremented, so selection and update always agree
+                # on which phase this decision belongs to.
                 # -------------------------------------------------
 
-                if global_meta_steps < warmup_steps:
+                in_warmup = (
+                    global_meta_steps < warmup_steps
+                )
+
+                probs = None
+                q_values = None
+
+                if in_warmup:
 
                     controller_id = random.randrange(4)
 
                     selection_mode = "warmup"
 
                 else:
+
+                    # Record what the policy and critic believe
+                    # BEFORE this decision's update, i.e. the
+                    # distribution the controller is sampled from.
+                    probs, q_values = inspect_policy(
+                        meta,
+                        meta_state,
+                    )
+
+                    episode_probs.append(probs)
+                    episode_q.append(q_values)
 
                     controller_id = meta.act(
                         meta_state,
@@ -921,6 +1066,8 @@ def main():
 
                     selection_mode = "policy"
 
+                # The only place this counter is incremented:
+                # exactly once per Meta-SAC decision.
                 global_meta_steps += 1
 
                 controller_id = int(
@@ -958,6 +1105,11 @@ def main():
                 interval_reward = 0.0
 
                 interval_steps = 0
+
+                # True only if SUMO itself ended the episode (no
+                # vehicles left). Hitting the episode time limit is
+                # a truncation, not a terminal state.
+                terminal = False
 
                 while (
                     interval_steps
@@ -1000,8 +1152,10 @@ def main():
                         target_stage
                     )
 
+                    terminal = bool(term)
+
                     done = (
-                        bool(term)
+                        terminal
                         or bool(trunc)
                     )
 
@@ -1037,6 +1191,30 @@ def main():
                     )
 
                 # =============================================
+                # WARM-UP REWARD DIAGNOSTICS
+                # =============================================
+                #
+                # Record the reward for this controller-selection
+                # interval only while Meta-SAC is in its random
+                # warm-up phase.
+                #
+                # `in_warmup` was captured before the global counter
+                # was incremented, so exactly the first
+                # `warmup_steps` decisions are recorded.
+                # =============================================
+
+                if in_warmup:
+                    warmup_rewards[controller_id].append(
+                        interval_reward
+                    )
+
+                    warmup_scenario_rewards[
+                        scenario_name
+                    ][controller_id].append(
+                        interval_reward
+                    )
+
+                # =============================================
                 # BUILD NEXT META STATE
                 # =============================================
 
@@ -1057,6 +1235,12 @@ def main():
 
                 # =============================================
                 # STORE META TRANSITION
+                #
+                # Store `terminal`, not `done`: when the episode
+                # is cut off by the time limit, traffic is still
+                # flowing, so the critic must keep bootstrapping
+                # from next_meta_state instead of assuming zero
+                # future reward.
                 # =============================================
 
                 meta.rb.add(
@@ -1064,20 +1248,40 @@ def main():
                     controller_id,
                     interval_reward,
                     next_meta_state,
-                    done,
+                    terminal,
                 )
 
                 # =============================================
                 # UPDATE META-SAC
+                #
+                # Skipped during warm-up: the random-controller
+                # experience is only stored. Learning starts with
+                # the first policy-selected decision.
                 # =============================================
 
-                loss = meta.update(
-                    batch_size
-                )
+                loss = None
+
+                if not in_warmup:
+
+                    for _ in range(updates_per_decision):
+
+                        loss = meta.update(
+                            batch_size
+                        )
+
+                        if loss is not None:
+
+                            meta_updates += 1
 
                 # =============================================
                 # LOG DECISION
                 # =============================================
+
+                loss_text = (
+                    f"{loss:10.4f}"
+                    if loss is not None
+                    else f"{'-':>10}"
+                )
 
                 print(
                     f"  decision="
@@ -1089,9 +1293,152 @@ def main():
                     f"steps="
                     f"{interval_steps:02d} "
                     f"reward="
-                    f"{interval_reward:8.3f}"
+                    f"{interval_reward:8.3f} "
+                    f"loss="
+                    f"{loss_text}"
                 )
 
+                # ---------------------------------------------
+                # Policy/Q diagnostics (after warm-up only:
+                # during warm-up the networks are not trained).
+                # Order: Fixed, Webster, SOTL, SAC Expert.
+                # ---------------------------------------------
+
+                if probs is not None:
+
+                    print(
+                        f"    diag scenario={scenario_name:<10} "
+                        f"action={controller_id} "
+                        f"policy=["
+                        + " ".join(f"{p:.3f}" for p in probs)
+                        + "] Q=["
+                        + " ".join(f"{q:9.2f}" for q in q_values)
+                        + "]"
+                    )
+
+                if (
+                    global_meta_steps == warmup_steps
+                    and not warmup_diagnostic_printed
+                ):
+
+                    warmup_diagnostic_printed = True
+
+                    controller_names = {
+                        0: "Fixed-Time",
+                        1: "Webster",
+                        2: "SOTL",
+                        3: "SAC Expert",
+                    }
+
+                    print()
+                    print("=" * 70)
+                    print("WARM-UP REWARD DIAGNOSTIC")
+                    print("=" * 70)
+                    print(
+                        "Rewards are the accumulated rewards for "
+                        "each Meta-SAC decision interval."
+                    )
+                    print(
+                        "Higher reward (less negative) is better."
+                    )
+                    print()
+
+                    for cid in range(4):
+
+                        rewards = warmup_rewards[cid]
+
+                        if not rewards:
+                            print(
+                                f"{controller_names[cid]:<12} "
+                                f"count=0"
+                            )
+                            continue
+
+                        rewards_sorted = sorted(rewards)
+                        n = len(rewards_sorted)
+
+                        mean_reward = (
+                            sum(rewards_sorted) / n
+                        )
+
+                        if n % 2 == 1:
+                            median_reward = (
+                                rewards_sorted[n // 2]
+                            )
+                        else:
+                            median_reward = (
+                                rewards_sorted[n // 2 - 1]
+                                + rewards_sorted[n // 2]
+                            ) / 2.0
+
+                        print(
+                            f"{controller_names[cid]:<12} "
+                            f"count={n:4d} "
+                            f"mean={mean_reward:10.3f} "
+                            f"median={median_reward:10.3f}"
+                        )
+
+                    print()
+                    print("WARM-UP REWARD BY SCENARIO")
+                    print("-" * 70)
+
+                    for scenario in TRAINING_SCENARIOS:
+
+                        print(f"Scenario: {scenario}")
+
+                        for cid in range(4):
+
+                            rewards = (
+                                warmup_scenario_rewards[
+                                    scenario
+                                ][cid]
+                            )
+
+                            if not rewards:
+                                print(
+                                    f"  "
+                                    f"{controller_names[cid]:<12} "
+                                    f"count=0"
+                                )
+                                continue
+
+                            rewards_sorted = sorted(rewards)
+                            n = len(rewards_sorted)
+
+                            mean_reward = (
+                                sum(rewards_sorted) / n
+                            )
+
+                            if n % 2 == 1:
+                                median_reward = (
+                                    rewards_sorted[n // 2]
+                                )
+                            else:
+                                median_reward = (
+                                    rewards_sorted[n // 2 - 1]
+                                    + rewards_sorted[n // 2]
+                                ) / 2.0
+
+                            print(
+                                f"  "
+                                f"{controller_names[cid]:<12} "
+                                f"count={n:4d} "
+                                f"mean={mean_reward:10.3f} "
+                                f"median={median_reward:10.3f}"
+                            )
+
+                        print()
+
+                    print("=" * 70)
+                    print(
+                        f"Warm-up complete: {warmup_steps} "
+                        f"random decisions stored "
+                        f"(replay size={len(meta.rb)})."
+                    )
+                    print("Meta-SAC learning starts now.")
+                    print("=" * 70)
+                    print()
+                    
             # =================================================
             # EPISODE SUMMARY
             # =================================================
@@ -1117,6 +1464,27 @@ def main():
                 f"SAC={controller_counts[3]}"
             )
 
+            if episode_probs:
+
+                mean_probs = np.mean(episode_probs, axis=0)
+                mean_q = np.mean(episode_q, axis=0)
+
+                print(
+                    "mean policy: "
+                    f"Fixed={mean_probs[0]:.3f} "
+                    f"Webster={mean_probs[1]:.3f} "
+                    f"SOTL={mean_probs[2]:.3f} "
+                    f"SAC={mean_probs[3]:.3f}"
+                )
+
+                print(
+                    "mean Q     : "
+                    f"Fixed={mean_q[0]:.2f} "
+                    f"Webster={mean_q[1]:.2f} "
+                    f"SOTL={mean_q[2]:.2f} "
+                    f"SAC={mean_q[3]:.2f}"
+                )
+
             print(
                 f"replay size="
                 f"{len(meta.rb)}"
@@ -1126,6 +1494,19 @@ def main():
                 f"global meta steps="
                 f"{global_meta_steps}"
             )
+
+            print(
+                f"meta updates="
+                f"{meta_updates}"
+            )
+
+            if meta.last_entropy is not None:
+
+                print(
+                    f"alpha={meta.alpha:.4f} "
+                    f"policy entropy={meta.last_entropy:.3f} "
+                    f"(target {meta.target_entropy:.3f})"
+                )
 
             print(
                 "-" * 70
