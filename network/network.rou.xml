@@ -33,7 +33,7 @@
         route="r_ns"
         begin="0"
         end="900"
-        vehsPerHour="150"
+        vehsPerHour="600"
         departLane="best"
         departSpeed="max"/>
 
@@ -43,7 +43,7 @@
         route="r_sn"
         begin="0"
         end="900"
-        vehsPerHour="150"
+        vehsPerHour="200"
         departLane="best"
         departSpeed="max"/>
 
@@ -53,7 +53,7 @@
         route="r_ew"
         begin="0"
         end="900"
-        vehsPerHour="600"
+        vehsPerHour="500"
         departLane="best"
         departSpeed="max"/>
 
@@ -63,7 +63,7 @@
         route="r_we"
         begin="0"
         end="900"
-        vehsPerHour="600"
+        vehsPerHour="100"
         departLane="best"
         departSpeed="max"/>
 

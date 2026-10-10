@@ -186,8 +186,6 @@ pip install -r requirements.txt
 ```text
 hatcs_lstm_scratch/
 │
-├── agents/
-│
 ├── checkpoints/
 │
 ├── configs/
@@ -195,7 +193,6 @@ hatcs_lstm_scratch/
 │
 ├── controllers/
 │   ├── controller_manager.py
-│   ├── meta_controller.py
 │   ├── rules.py
 │   └── sac_expert.py
 │
@@ -212,7 +209,6 @@ hatcs_lstm_scratch/
 │
 ├── scripts/
 │   ├── generate_sumo_network.py
-│   ├── test_controllers.py
 │   ├── collect_lstm.py
 │   ├── train_lstm.py
 │   ├── train_sac.py
@@ -220,7 +216,13 @@ hatcs_lstm_scratch/
 │   ├── evaluate.py
 │   ├── evaluate_scenarios.py
 │   ├── diagnose_meta_policy.py
-│   └── ...
+│   ├── run_pipeline.py
+│   ├── validate_project.py
+│   └── verification/
+│       ├── audit_pathway.py
+│       ├── audit_critic_counterfactual.py
+│       ├── verify_lstm_data.py
+│       └── test_meta_sac_math.py
 │
 ├── utils/
 │   └── replay.py
@@ -393,15 +395,15 @@ checkpoints/meta_sac.pt
 
 ---
 
-# 14. Test the Individual Controllers
+# 14. Verify the Controllers
 
 Run:
 
 ```bash
-python scripts/test_controllers.py
+python scripts/verification/audit_pathway.py .
 ```
 
-This tests the classical controllers and verifies that they produce valid signal-stage requests while respecting the configured timing constraints.
+This runs every controller in every scenario through the same pathway Meta-SAC uses. It checks that each episode return matches `results/multi_scenario/baseline_results.csv`, and that SUMO's actual signal phase never drifts from the environment's stage. It also reports the longest green each controller holds. Other checks are in `scripts/verification/`; see `FINAL_RUN_COMMANDS.md`.
 
 ---
 
@@ -410,10 +412,12 @@ This tests the classical controllers and verifies that they produce valid signal
 Run:
 
 ```bash
-python scripts/evaluate.py --checkpoint results/hier_seed_11
+python scripts/evaluate_scenarios.py
 ```
 
-This evaluates the integrated hierarchical traffic signal control system.
+This evaluates the four controllers and the integrated hierarchical system in all four scenarios, with Meta-SAC choosing a controller every 15 s. It writes `results/multi_scenario/multi_scenario_results.csv`.
+
+`python scripts/evaluate.py` is a single-scenario cross-check. It evaluates whichever route file is currently in `network/`, and its Meta-SAC re-selects the controller every second.
 
 ---
 
@@ -603,11 +607,11 @@ python scripts/train_sac.py
 # Train Meta-SAC
 python scripts/train_meta.py
 
-# Test the individual controllers
-python scripts/test_controllers.py
+# Verify the individual controllers
+python scripts/verification/audit_pathway.py .
 
-# Run integrated evaluation
-python scripts/evaluate.py --checkpoint results/hier_seed_11
+# Run single-scenario cross-check
+python scripts/evaluate.py
 
 # Run multi-scenario evaluation
 python scripts/evaluate_scenarios.py
@@ -768,8 +772,8 @@ python scripts/train_lstm.py
 python scripts/train_sac.py
 python scripts/train_meta.py
 
-python scripts/test_controllers.py
 python scripts/evaluate_scenarios.py
+python scripts/verification/audit_pathway.py .
 ```
 
 ---

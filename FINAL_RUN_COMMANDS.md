@@ -73,11 +73,16 @@ python scripts/diagnose_meta_policy.py
 results/multi_scenario/baseline_results.csv
 results/multi_scenario/multi_scenario_results.csv
 results/evaluation.csv
-results/meta_policy_diagnostic/meta_policy_diagnostic.csv
+results/meta_policy_diagnostic.csv
 ```
 
-The new files are produced only after the final implementation has been trained/evaluated. The pre-final results are archived under:
+## 9. Verification
 
-```text
-results/archive_pre_final/
+Run from the project root. Run SUMO-using scripts one at a time, because they share the `network/` files.
+
+```bash
+python scripts/verification/test_meta_sac_math.py      # SAC equations and auto-alpha (no SUMO)
+python scripts/verification/audit_pathway.py .         # controllers via the Meta-SAC pathway, phase-sync check
+python scripts/verification/verify_lstm_data.py .      # replays LSTM data collection
+python scripts/verification/audit_critic_counterfactual.py . checkpoints/meta_sac.pt -1 2 balanced
 ```
